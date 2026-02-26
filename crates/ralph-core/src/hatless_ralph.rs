@@ -817,6 +817,9 @@ ralph emit "build.done" "tests: pass, lint: pass, typecheck: pass, audit: pass, 
 ralph emit "review.done" --json '{{"status": "approved", "issues": 0}}'
 ```
 
+For gated events (`build.done`, `review.done`, `verify.passed`), plain-text gate tokens are canonical.
+JSON payloads are accepted, but they MUST include equivalent gate fields.
+
 You MUST NOT use echo/cat to write events because shell escaping breaks JSON.
 
 {detailed_output_hint}

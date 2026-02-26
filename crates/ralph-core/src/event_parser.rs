@@ -7,6 +7,7 @@
 //! ```
 
 use ralph_proto::{Event, HatId};
+use serde_json::{Map, Value};
 
 /// Strips ANSI escape sequences from a string.
 ///
@@ -323,6 +324,59 @@ impl EventParser {
         // Strip ANSI codes before checking for evidence strings
         let clean_payload = strip_ansi(payload);
 
+        if let Some(payload_obj) = Self::parse_payload_json_object(&clean_payload)
+            && Self::has_any_backpressure_keys(&payload_obj)
+        {
+            let tests_passed = payload_obj
+                .get("tests")
+                .and_then(Self::parse_pass_fail_value)
+                .unwrap_or(false);
+            let lint_passed = payload_obj
+                .get("lint")
+                .and_then(Self::parse_pass_fail_value)
+                .unwrap_or(false);
+            let typecheck_passed = payload_obj
+                .get("typecheck")
+                .and_then(Self::parse_pass_fail_value)
+                .unwrap_or(false);
+            let audit_passed = payload_obj
+                .get("audit")
+                .and_then(Self::parse_pass_fail_value)
+                .unwrap_or(false);
+            let coverage_passed = payload_obj
+                .get("coverage")
+                .and_then(Self::parse_pass_fail_value)
+                .unwrap_or(false);
+            let complexity_score = payload_obj
+                .get("complexity")
+                .and_then(Self::parse_numeric_value);
+            let duplication_passed = payload_obj
+                .get("duplication")
+                .and_then(Self::parse_pass_fail_value)
+                .unwrap_or(false);
+            let performance_regression = payload_obj
+                .get("performance")
+                .or_else(|| payload_obj.get("perf"))
+                .and_then(Self::parse_performance_regression_value);
+            let mutants = payload_obj
+                .get("mutants")
+                .and_then(Self::parse_mutation_evidence_json);
+            let specs_verified = payload_obj.get("specs").and_then(Self::parse_pass_fail_value);
+
+            return Some(BackpressureEvidence {
+                tests_passed,
+                lint_passed,
+                typecheck_passed,
+                audit_passed,
+                coverage_passed,
+                complexity_score,
+                duplication_passed,
+                performance_regression,
+                mutants,
+                specs_verified,
+            });
+        }
+
         let tests_passed = clean_payload.contains("tests: pass");
         let lint_passed = clean_payload.contains("lint: pass");
         let typecheck_passed = clean_payload.contains("typecheck: pass");
@@ -387,6 +441,39 @@ impl EventParser {
             status,
             score_percent,
         })
+    }
+
+    fn parse_mutation_evidence_json(value: &Value) -> Option<MutationEvidence> {
+        match value {
+            Value::String(raw) => {
+                let pseudo = format!("mutants: {raw}");
+                Self::parse_mutation_evidence(&pseudo)
+            }
+            Value::Object(obj) => {
+                let status = obj
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(|status| match status.to_ascii_lowercase().as_str() {
+                        "pass" => MutationStatus::Pass,
+                        "warn" => MutationStatus::Warn,
+                        "fail" => MutationStatus::Fail,
+                        _ => MutationStatus::Unknown,
+                    })
+                    .unwrap_or(MutationStatus::Unknown);
+
+                let score_percent = obj
+                    .get("score_percent")
+                    .or_else(|| obj.get("score"))
+                    .or_else(|| obj.get("percent"))
+                    .and_then(Self::parse_numeric_value);
+
+                Some(MutationEvidence {
+                    status,
+                    score_percent,
+                })
+            }
+            _ => None,
+        }
     }
 
     fn parse_complexity_evidence(clean_payload: &str) -> Option<f64> {
@@ -522,6 +609,24 @@ impl EventParser {
     pub fn parse_review_evidence(payload: &str) -> Option<ReviewEvidence> {
         let clean_payload = strip_ansi(payload);
 
+        if let Some(payload_obj) = Self::parse_payload_json_object(&clean_payload)
+            && (payload_obj.contains_key("tests") || payload_obj.contains_key("build"))
+        {
+            let tests_passed = payload_obj
+                .get("tests")
+                .and_then(Self::parse_pass_fail_value)
+                .unwrap_or(false);
+            let build_passed = payload_obj
+                .get("build")
+                .and_then(Self::parse_pass_fail_value)
+                .unwrap_or(false);
+
+            return Some(ReviewEvidence {
+                tests_passed,
+                build_passed,
+            });
+        }
+
         let tests_passed = clean_payload.contains("tests: pass");
         let build_passed = clean_payload.contains("build: pass");
 
@@ -552,6 +657,73 @@ impl EventParser {
     /// Note: ANSI escape codes are stripped before parsing.
     pub fn parse_quality_report(payload: &str) -> Option<QualityReport> {
         let clean_payload = strip_ansi(payload);
+
+        if let Some(payload_obj) = Self::parse_payload_json_object(&clean_payload) {
+            let mut report = QualityReport {
+                tests_passed: None,
+                lint_passed: None,
+                audit_passed: None,
+                coverage_percent: None,
+                mutation_percent: None,
+                complexity_score: None,
+                specs_verified: None,
+            };
+            let mut seen = false;
+
+            let tests = Self::lookup_quality_value(&payload_obj, "tests")
+                .and_then(Self::parse_pass_fail_value);
+            if tests.is_some() {
+                report.tests_passed = tests;
+                seen = true;
+            }
+
+            let lint =
+                Self::lookup_quality_value(&payload_obj, "lint").and_then(Self::parse_pass_fail_value);
+            if lint.is_some() {
+                report.lint_passed = lint;
+                seen = true;
+            }
+
+            let audit = Self::lookup_quality_value(&payload_obj, "audit")
+                .and_then(Self::parse_pass_fail_value);
+            if audit.is_some() {
+                report.audit_passed = audit;
+                seen = true;
+            }
+
+            let coverage = Self::lookup_quality_value(&payload_obj, "coverage")
+                .and_then(Self::parse_numeric_value);
+            if coverage.is_some() {
+                report.coverage_percent = coverage;
+                seen = true;
+            }
+
+            let mutation = Self::lookup_quality_value(&payload_obj, "mutation")
+                .and_then(Self::parse_numeric_value);
+            if mutation.is_some() {
+                report.mutation_percent = mutation;
+                seen = true;
+            }
+
+            let complexity = Self::lookup_quality_value(&payload_obj, "complexity")
+                .and_then(Self::parse_numeric_value);
+            if complexity.is_some() {
+                report.complexity_score = complexity;
+                seen = true;
+            }
+
+            let specs = Self::lookup_quality_value(&payload_obj, "specs")
+                .and_then(Self::parse_pass_fail_value);
+            if specs.is_some() {
+                report.specs_verified = specs;
+                seen = true;
+            }
+
+            if seen {
+                return Some(report);
+            }
+        }
+
         let mut report = QualityReport {
             tests_passed: None,
             lint_passed: None,
@@ -599,6 +771,91 @@ impl EventParser {
         }
 
         if seen { Some(report) } else { None }
+    }
+
+    fn parse_payload_json_object(payload: &str) -> Option<Map<String, Value>> {
+        serde_json::from_str::<Value>(payload).ok()?.as_object().cloned()
+    }
+
+    fn has_any_backpressure_keys(payload_obj: &Map<String, Value>) -> bool {
+        payload_obj.contains_key("tests")
+            || payload_obj.contains_key("lint")
+            || payload_obj.contains_key("typecheck")
+            || payload_obj.contains_key("audit")
+            || payload_obj.contains_key("coverage")
+            || payload_obj.contains_key("complexity")
+            || payload_obj.contains_key("duplication")
+            || payload_obj.contains_key("performance")
+            || payload_obj.contains_key("perf")
+            || payload_obj.contains_key("mutants")
+            || payload_obj.contains_key("specs")
+    }
+
+    fn parse_pass_fail_value(value: &Value) -> Option<bool> {
+        match value {
+            Value::Bool(v) => Some(*v),
+            Value::String(raw) => {
+                let normalized = raw.to_ascii_lowercase();
+                if normalized.contains("pass")
+                    || normalized.contains("ok")
+                    || normalized.contains("success")
+                    || normalized.contains("approved")
+                    || normalized == "true"
+                {
+                    Some(true)
+                } else if normalized.contains("fail")
+                    || normalized.contains("error")
+                    || normalized.contains("rejected")
+                    || normalized.contains("regression")
+                    || normalized == "false"
+                {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_numeric_value(value: &Value) -> Option<f64> {
+        match value {
+            Value::Number(n) => n.as_f64(),
+            Value::String(raw) => Self::extract_first_number(raw),
+            _ => None,
+        }
+    }
+
+    fn parse_performance_regression_value(value: &Value) -> Option<bool> {
+        match value {
+            Value::Bool(v) => Some(*v),
+            Value::String(raw) => {
+                let normalized = raw.to_ascii_lowercase();
+                if normalized.contains("regression") || normalized.contains("fail") {
+                    Some(true)
+                } else if normalized.contains("pass")
+                    || normalized.contains("ok")
+                    || normalized.contains("improved")
+                {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn lookup_quality_value<'a>(
+        payload_obj: &'a Map<String, Value>,
+        key: &str,
+    ) -> Option<&'a Value> {
+        payload_obj
+            .get("quality")
+            .and_then(Value::as_object)
+            .and_then(|quality| quality.get(key))
+            .or_else(|| payload_obj.get(&format!("quality.{key}")))
+            .or_else(|| payload_obj.get(key))
     }
 
     /// Checks if output contains the completion promise.
@@ -1107,6 +1364,66 @@ Still working..."#;
         let payload = "specs: pass";
         let evidence = EventParser::parse_backpressure_evidence(payload).unwrap();
         assert_eq!(evidence.specs_verified, Some(true));
+    }
+
+    #[test]
+    fn test_parse_backpressure_evidence_json_all_pass() {
+        let payload = r#"{"tests":"pass","lint":"pass","typecheck":"pass","audit":"pass","coverage":"pass","complexity":7,"duplication":"pass","performance":"pass","specs":"pass"}"#;
+        let evidence = EventParser::parse_backpressure_evidence(payload).unwrap();
+        assert!(evidence.all_passed());
+        assert_eq!(evidence.specs_verified, Some(true));
+        assert_eq!(evidence.performance_regression, Some(false));
+    }
+
+    #[test]
+    fn test_parse_backpressure_evidence_json_blocks_regression() {
+        let payload = r#"{"tests":"pass","lint":"pass","typecheck":"pass","audit":"pass","coverage":"pass","complexity":7,"duplication":"pass","performance":"regression"}"#;
+        let evidence = EventParser::parse_backpressure_evidence(payload).unwrap();
+        assert_eq!(evidence.performance_regression, Some(true));
+        assert!(!evidence.all_passed());
+    }
+
+    #[test]
+    fn test_parse_backpressure_evidence_json_mutants_object() {
+        let payload = r#"{"tests":"pass","lint":"pass","typecheck":"pass","audit":"pass","coverage":"pass","complexity":7,"duplication":"pass","performance":"pass","mutants":{"status":"warn","score_percent":65}}"#;
+        let evidence = EventParser::parse_backpressure_evidence(payload).unwrap();
+        let mutants = evidence.mutants.as_ref().unwrap();
+        assert_eq!(mutants.status, MutationStatus::Warn);
+        assert_eq!(mutants.score_percent, Some(65.0));
+        assert!(evidence.all_passed());
+    }
+
+    #[test]
+    fn test_parse_review_evidence_json() {
+        let payload = r#"{"tests":"pass","build":"pass"}"#;
+        let evidence = EventParser::parse_review_evidence(payload).unwrap();
+        assert!(evidence.tests_passed);
+        assert!(evidence.build_passed);
+        assert!(evidence.is_verified());
+    }
+
+    #[test]
+    fn test_parse_quality_report_json_nested() {
+        let payload = r#"{"quality":{"tests":"pass","coverage":82,"lint":"pass","audit":"pass","mutation":71,"complexity":7,"specs":"pass"}}"#;
+        let report = EventParser::parse_quality_report(payload).unwrap();
+        assert_eq!(report.tests_passed, Some(true));
+        assert_eq!(report.coverage_percent, Some(82.0));
+        assert_eq!(report.mutation_percent, Some(71.0));
+        assert_eq!(report.complexity_score, Some(7.0));
+        assert_eq!(report.specs_verified, Some(true));
+        assert!(report.meets_thresholds());
+    }
+
+    #[test]
+    fn test_parse_quality_report_json_flat() {
+        let payload = r#"{"quality.tests":"pass","quality.coverage":"82%","quality.lint":"pass","quality.audit":"pass","quality.mutation":"71%","quality.complexity":"7","quality.specs":"pass"}"#;
+        let report = EventParser::parse_quality_report(payload).unwrap();
+        assert_eq!(report.tests_passed, Some(true));
+        assert_eq!(report.coverage_percent, Some(82.0));
+        assert_eq!(report.mutation_percent, Some(71.0));
+        assert_eq!(report.complexity_score, Some(7.0));
+        assert_eq!(report.specs_verified, Some(true));
+        assert!(report.meets_thresholds());
     }
 
     #[test]

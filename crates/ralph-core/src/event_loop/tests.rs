@@ -593,6 +593,23 @@ fn write_event_to_jsonl(path: &std::path::Path, topic: &str, payload: &str) {
     writeln!(file, "{}", event_json).unwrap();
 }
 
+/// Helper to write an event with a structured JSON payload to a JSONL file.
+fn write_event_to_jsonl_object(path: &std::path::Path, topic: &str, payload: serde_json::Value) {
+    use std::io::Write;
+    let ts = chrono::Utc::now().to_rfc3339();
+    let event_json = serde_json::json!({
+        "topic": topic,
+        "payload": payload,
+        "ts": ts
+    });
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    writeln!(file, "{}", event_json).unwrap();
+}
+
 #[test]
 fn test_loop_thrashing_detection() {
     use tempfile::tempdir;
@@ -2280,6 +2297,60 @@ fn test_build_done_backpressure_accepts_mutants_warning() {
 }
 
 #[test]
+fn test_build_done_backpressure_accepts_json_payload() {
+    use tempfile::tempdir;
+
+    let temp_dir = tempdir().unwrap();
+    let events_path = temp_dir.path().join("events.jsonl");
+
+    let config = RalphConfig::default();
+    let mut event_loop = EventLoop::new(config);
+    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+
+    write_event_to_jsonl_object(
+        &events_path,
+        "build.done",
+        serde_json::json!({
+            "tests": "pass",
+            "lint": "pass",
+            "typecheck": "pass",
+            "audit": "pass",
+            "coverage": "pass",
+            "complexity": 7,
+            "duplication": "pass",
+            "performance": "pass",
+            "specs": "pass"
+        }),
+    );
+    let _ = event_loop.process_events_from_jsonl();
+
+    let empty = Vec::new();
+    let pending_topics: Vec<String> = event_loop
+        .bus
+        .hat_ids()
+        .flat_map(|id| {
+            event_loop
+                .bus
+                .peek_pending(id)
+                .unwrap_or(&empty)
+                .iter()
+                .map(|e| e.topic.to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    assert!(
+        pending_topics.contains(&"build.done".to_string()),
+        "build.done JSON payload should pass through. Got: {:?}",
+        pending_topics
+    );
+    assert!(
+        !pending_topics.contains(&"build.blocked".to_string()),
+        "build.done JSON payload should not be blocked"
+    );
+}
+
+#[test]
 fn test_build_done_backpressure_rejects_high_complexity() {
     use tempfile::tempdir;
 
@@ -2441,6 +2512,53 @@ fn test_review_done_backpressure_accepts_verified() {
 }
 
 #[test]
+fn test_review_done_backpressure_accepts_json_payload() {
+    use tempfile::tempdir;
+
+    let temp_dir = tempdir().unwrap();
+    let events_path = temp_dir.path().join("events.jsonl");
+
+    let config = RalphConfig::default();
+    let mut event_loop = EventLoop::new(config);
+    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+
+    write_event_to_jsonl_object(
+        &events_path,
+        "review.done",
+        serde_json::json!({
+            "tests": "pass",
+            "build": "pass"
+        }),
+    );
+    let _ = event_loop.process_events_from_jsonl();
+
+    let empty = Vec::new();
+    let pending_topics: Vec<String> = event_loop
+        .bus
+        .hat_ids()
+        .flat_map(|id| {
+            event_loop
+                .bus
+                .peek_pending(id)
+                .unwrap_or(&empty)
+                .iter()
+                .map(|e| e.topic.to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    assert!(
+        pending_topics.contains(&"review.done".to_string()),
+        "review.done JSON payload should pass through. Got: {:?}",
+        pending_topics
+    );
+    assert!(
+        !pending_topics.contains(&"review.blocked".to_string()),
+        "review.done JSON payload should not be blocked"
+    );
+}
+
+#[test]
 fn test_review_done_backpressure_rejects_unverified() {
     use tempfile::tempdir;
 
@@ -2558,6 +2676,60 @@ fn test_verify_passed_backpressure_accepts_quality_report() {
     assert!(
         !pending_topics.contains(&"verify.failed".to_string()),
         "verify.passed should not be blocked by quality report"
+    );
+}
+
+#[test]
+fn test_verify_passed_backpressure_accepts_json_payload() {
+    use tempfile::tempdir;
+
+    let temp_dir = tempdir().unwrap();
+    let events_path = temp_dir.path().join("events.jsonl");
+
+    let config = RalphConfig::default();
+    let mut event_loop = EventLoop::new(config);
+    event_loop.event_reader = crate::event_reader::EventReader::new(&events_path);
+
+    write_event_to_jsonl_object(
+        &events_path,
+        "verify.passed",
+        serde_json::json!({
+            "quality": {
+                "tests": "pass",
+                "coverage": 82,
+                "lint": "pass",
+                "audit": "pass",
+                "mutation": 72,
+                "complexity": 7,
+                "specs": "pass"
+            }
+        }),
+    );
+    let _ = event_loop.process_events_from_jsonl();
+
+    let empty = Vec::new();
+    let pending_topics: Vec<String> = event_loop
+        .bus
+        .hat_ids()
+        .flat_map(|id| {
+            event_loop
+                .bus
+                .peek_pending(id)
+                .unwrap_or(&empty)
+                .iter()
+                .map(|e| e.topic.to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    assert!(
+        pending_topics.contains(&"verify.passed".to_string()),
+        "verify.passed JSON payload should pass through. Got: {:?}",
+        pending_topics
+    );
+    assert!(
+        !pending_topics.contains(&"verify.failed".to_string()),
+        "verify.passed JSON payload should not be blocked"
     );
 }
 
