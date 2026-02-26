@@ -22,7 +22,7 @@ use std::io::{BufWriter, IsTerminal, stdin, stdout};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
 use crate::display::{build_tui_hat_map, print_iteration_separator, print_termination};
@@ -34,6 +34,19 @@ pub(crate) struct ExecutionOutcome {
     pub output: String,
     pub success: bool,
     pub termination: Option<TerminationReason>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchdogReason {
+    HardTimeout,
+    NoEventTimeout,
+}
+
+#[derive(Debug, Clone)]
+struct WatchdogTrigger {
+    reason: WatchdogReason,
+    elapsed: Duration,
+    no_event_elapsed: Duration,
 }
 
 /// Core loop implementation supporting both fresh start and continue modes.
@@ -348,6 +361,7 @@ pub async fn run_loop_impl(
     // Track consecutive fallback attempts to prevent infinite loops
     let mut consecutive_fallbacks: u32 = 0;
     const MAX_FALLBACK_ATTEMPTS: u32 = 3;
+    let mut last_progress_at = Instant::now();
 
     // Initialize loop history if we have a loop context
     let loop_history = loop_context
@@ -938,7 +952,22 @@ pub async fn run_loop_impl(
                 None
             };
 
-        // Race execution against interrupt signal for immediate termination on Ctrl+C
+        let events_path = resolve_current_events_path(&ctx);
+        let watchdog_config = config.event_loop.watchdog.clone();
+        let watchdog_enabled = watchdog_config.enabled;
+        let (watchdog_tx, mut watchdog_rx) = tokio::sync::mpsc::unbounded_channel();
+        let watchdog_handle = if watchdog_enabled {
+            Some(tokio::spawn(run_iteration_watchdog(
+                watchdog_config.clone(),
+                events_path.clone(),
+                last_progress_at,
+                watchdog_tx,
+            )))
+        } else {
+            None
+        };
+
+        // Race execution against interrupt signal and watchdog for immediate recovery.
         let mut interrupt_rx_clone = interrupt_rx.clone();
         let interrupt_rx_for_pty = interrupt_rx.clone();
         let tui_lines_for_pty = tui_lines.clone();
@@ -971,19 +1000,11 @@ pub async fn run_loop_impl(
         let outcome = tokio::select! {
             result = execute_future => result?,
             _ = interrupt_rx_clone.changed() => {
-                // Immediately terminate children via process group signal
-                #[cfg(unix)]
-                {
-                    use nix::sys::signal::{killpg, Signal};
-                    use nix::unistd::getpgrp;
-                    let pgid = getpgrp();
-                    debug!("Sending SIGTERM to process group {}", pgid);
-                    let _ = killpg(pgid, Signal::SIGTERM);
-
-                    // Wait briefly for graceful exit, then SIGKILL
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    let _ = killpg(pgid, Signal::SIGKILL);
+                if let Some(handle) = watchdog_handle.as_ref() {
+                    handle.abort();
                 }
+                // Immediately terminate children via process group signal
+                terminate_process_group().await;
 
                 let reason = TerminationReason::Interrupted;
                 let terminate_event = event_loop.publish_terminate_event(&reason);
@@ -993,7 +1014,45 @@ pub async fn run_loop_impl(
                 let _ = terminated_tx.send(true);
                 return Ok(reason);
             }
+            trigger = watchdog_rx.recv(), if watchdog_enabled => {
+                if let Some(handle) = watchdog_handle.as_ref() {
+                    handle.abort();
+                }
+
+                if let Some(trigger) = trigger {
+                    warn!(
+                        reason = ?trigger.reason,
+                        elapsed_secs = trigger.elapsed.as_secs(),
+                        no_event_secs = trigger.no_event_elapsed.as_secs(),
+                        hat = %display_hat.as_str(),
+                        iteration,
+                        "Iteration watchdog triggered"
+                    );
+
+                    terminate_process_group().await;
+                    if let Err(e) = emit_watchdog_recovery_events(
+                        &events_path,
+                        &display_hat,
+                        iteration,
+                        trigger.reason,
+                        trigger.elapsed,
+                        trigger.no_event_elapsed,
+                    ) {
+                        warn!(error = %e, path = ?events_path, "Failed to write watchdog recovery events");
+                    }
+                }
+
+                ExecutionOutcome {
+                    output: String::new(),
+                    success: false,
+                    termination: None,
+                }
+            }
         };
+
+        if let Some(handle) = watchdog_handle {
+            handle.abort();
+        }
 
         if let Some(reason) = outcome.termination {
             let terminate_event = event_loop.publish_terminate_event(&reason);
@@ -1079,6 +1138,9 @@ pub async fn run_loop_impl(
             .inspect_err(|e| warn!(error = %e, "Failed to read events from JSONL"))
             .map(|r| r.had_events)
             .unwrap_or(false);
+        if agent_wrote_events {
+            last_progress_at = Instant::now();
+        }
 
         // Inject default_publishes for active hats only when agent wrote no events
         if !agent_wrote_events {
@@ -1197,6 +1259,142 @@ fn resolve_current_events_path(ctx: &LoopContext) -> PathBuf {
             }
         })
         .unwrap_or_else(|| ctx.events_path())
+}
+
+async fn terminate_process_group() {
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{Signal, killpg};
+        use nix::unistd::getpgrp;
+
+        let pgid = getpgrp();
+        debug!("Sending SIGTERM to process group {}", pgid);
+        let _ = killpg(pgid, Signal::SIGTERM);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let _ = killpg(pgid, Signal::SIGKILL);
+    }
+}
+
+fn event_file_size(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+async fn run_iteration_watchdog(
+    config: ralph_core::WatchdogConfig,
+    events_path: PathBuf,
+    last_progress_at: Instant,
+    tx: tokio::sync::mpsc::UnboundedSender<WatchdogTrigger>,
+) {
+    if !config.enabled {
+        return;
+    }
+
+    let poll_interval = Duration::from_secs(config.poll_interval_seconds.max(1));
+    let hard_timeout = Duration::from_secs(config.hard_timeout_seconds);
+    let no_event_timeout = Duration::from_secs(config.no_event_timeout_seconds);
+
+    let started_at = Instant::now();
+    let mut last_event_activity = last_progress_at;
+    let mut observed_size = event_file_size(&events_path);
+
+    loop {
+        tokio::time::sleep(poll_interval).await;
+        let now = Instant::now();
+
+        let size = event_file_size(&events_path);
+        if size > observed_size {
+            observed_size = size;
+            last_event_activity = now;
+        }
+
+        let elapsed = now.duration_since(started_at);
+        let no_event_elapsed = now.duration_since(last_event_activity);
+
+        if elapsed >= hard_timeout {
+            let _ = tx.send(WatchdogTrigger {
+                reason: WatchdogReason::HardTimeout,
+                elapsed,
+                no_event_elapsed,
+            });
+            return;
+        }
+
+        if no_event_elapsed >= no_event_timeout {
+            let _ = tx.send(WatchdogTrigger {
+                reason: WatchdogReason::NoEventTimeout,
+                elapsed,
+                no_event_elapsed,
+            });
+            return;
+        }
+    }
+}
+
+fn watchdog_recovery_topic(active_hat: &HatId) -> &'static str {
+    if active_hat.as_str().to_ascii_lowercase().contains("review") {
+        "review.changes_requested"
+    } else {
+        "build.blocked"
+    }
+}
+
+fn emit_watchdog_recovery_events(
+    events_path: &Path,
+    active_hat: &HatId,
+    iteration: u32,
+    reason: WatchdogReason,
+    elapsed: Duration,
+    no_event_elapsed: Duration,
+) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(events_path)?;
+    let mut writer = std::io::BufWriter::new(file);
+    let ts = chrono::Utc::now().to_rfc3339();
+
+    let reason_text = match reason {
+        WatchdogReason::HardTimeout => "hard_timeout",
+        WatchdogReason::NoEventTimeout => "no_event_timeout",
+    };
+
+    let stalled_payload = format!(
+        "reason={} hat={} iteration={} elapsed_seconds={} no_event_seconds={}",
+        reason_text,
+        active_hat.as_str(),
+        iteration,
+        elapsed.as_secs(),
+        no_event_elapsed.as_secs()
+    );
+    let stalled_event = serde_json::json!({
+        "topic": "event.stalled",
+        "payload": stalled_payload,
+        "ts": ts,
+    });
+    let stalled_line =
+        serde_json::to_string(&stalled_event).map_err(|e| std::io::Error::other(e.to_string()))?;
+    writeln!(writer, "{}", stalled_line)?;
+
+    let recovery_topic = watchdog_recovery_topic(active_hat);
+    let recovery_payload = format!(
+        "watchdog {} for {} at iteration {}",
+        reason_text,
+        active_hat.as_str(),
+        iteration
+    );
+    let recovery_event = serde_json::json!({
+        "topic": recovery_topic,
+        "payload": recovery_payload,
+        "ts": chrono::Utc::now().to_rfc3339(),
+    });
+    let recovery_line =
+        serde_json::to_string(&recovery_event).map_err(|e| std::io::Error::other(e.to_string()))?;
+    writeln!(writer, "{}", recovery_line)?;
+    writer.flush()?;
+
+    Ok(())
 }
 
 fn prepare_tui_iteration(
@@ -1991,6 +2189,57 @@ mod tests {
             convert_termination_type(termination_type, false),
             Some(TerminationReason::Interrupted),
             "ForceKill should terminate in autonomous mode"
+        );
+    }
+
+    #[test]
+    fn test_watchdog_recovery_topic_uses_review_changes_for_reviewer_hats() {
+        assert_eq!(
+            watchdog_recovery_topic(&HatId::new("reviewer")),
+            "review.changes_requested"
+        );
+        assert_eq!(
+            watchdog_recovery_topic(&HatId::new("SecurityReviewer")),
+            "review.changes_requested"
+        );
+        assert_eq!(
+            watchdog_recovery_topic(&HatId::new("builder")),
+            "build.blocked"
+        );
+    }
+
+    #[test]
+    fn test_emit_watchdog_recovery_events_writes_stalled_and_recovery_lines() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let events_path = temp_dir.path().join("events.jsonl");
+
+        emit_watchdog_recovery_events(
+            &events_path,
+            &HatId::new("reviewer"),
+            7,
+            WatchdogReason::NoEventTimeout,
+            Duration::from_secs(120),
+            Duration::from_secs(65),
+        )
+        .expect("emit watchdog recovery events");
+
+        let content = std::fs::read_to_string(&events_path).expect("read events");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 2, "expected exactly two recovery events");
+
+        let stalled: serde_json::Value =
+            serde_json::from_str(lines[0]).expect("parse stalled event line");
+        let recovery: serde_json::Value =
+            serde_json::from_str(lines[1]).expect("parse recovery event line");
+
+        assert_eq!(stalled["topic"], "event.stalled");
+        assert_eq!(recovery["topic"], "review.changes_requested");
+        assert!(
+            stalled["payload"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("no_event_timeout"),
+            "stalled payload should include watchdog reason"
         );
     }
 

@@ -610,6 +610,57 @@ pub struct EventLoopConfig {
     /// max_cost), consecutive failures, or explicit interrupt/stop.
     #[serde(default)]
     pub persistent: bool,
+
+    /// Watchdog settings for detecting and recovering from stalled iterations.
+    #[serde(default)]
+    pub watchdog: WatchdogConfig,
+}
+
+/// Per-iteration watchdog configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchdogConfig {
+    /// Enable watchdog monitoring for each iteration.
+    #[serde(default = "default_watchdog_enabled")]
+    pub enabled: bool,
+
+    /// Hard timeout for a single hat execution in seconds.
+    #[serde(default = "default_watchdog_hard_timeout")]
+    pub hard_timeout_seconds: u64,
+
+    /// Timeout for no new events being written in seconds.
+    #[serde(default = "default_watchdog_no_event_timeout")]
+    pub no_event_timeout_seconds: u64,
+
+    /// Poll interval for watchdog checks in seconds.
+    #[serde(default = "default_watchdog_poll_interval")]
+    pub poll_interval_seconds: u64,
+}
+
+fn default_watchdog_enabled() -> bool {
+    true
+}
+
+fn default_watchdog_hard_timeout() -> u64 {
+    1500 // 25 minutes
+}
+
+fn default_watchdog_no_event_timeout() -> u64 {
+    600 // 10 minutes
+}
+
+fn default_watchdog_poll_interval() -> u64 {
+    5
+}
+
+impl Default for WatchdogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_watchdog_enabled(),
+            hard_timeout_seconds: default_watchdog_hard_timeout(),
+            no_event_timeout_seconds: default_watchdog_no_event_timeout(),
+            poll_interval_seconds: default_watchdog_poll_interval(),
+        }
+    }
 }
 
 fn default_prompt_file() -> String {
@@ -647,6 +698,7 @@ impl Default for EventLoopConfig {
             starting_event: None,
             mutation_score_warn_threshold: None,
             persistent: false,
+            watchdog: WatchdogConfig::default(),
         }
     }
 }
@@ -1445,6 +1497,10 @@ mod tests {
         // Default config has no custom hats (uses default planner+builder)
         assert!(config.hats.is_empty());
         assert_eq!(config.event_loop.max_iterations, 100);
+        assert!(config.event_loop.watchdog.enabled);
+        assert_eq!(config.event_loop.watchdog.hard_timeout_seconds, 1500);
+        assert_eq!(config.event_loop.watchdog.no_event_timeout_seconds, 600);
+        assert_eq!(config.event_loop.watchdog.poll_interval_seconds, 5);
         assert!(!config.verbose);
         assert!(!config.features.preflight.enabled);
         assert!(!config.features.preflight.strict);
@@ -1458,6 +1514,11 @@ event_loop:
   prompt_file: "TASK.md"
   completion_promise: "DONE"
   max_iterations: 50
+  watchdog:
+    enabled: true
+    hard_timeout_seconds: 1800
+    no_event_timeout_seconds: 720
+    poll_interval_seconds: 10
 cli:
   backend: "claude"
 hats:
@@ -1471,6 +1532,10 @@ hats:
         // Custom hats are defined
         assert_eq!(config.hats.len(), 1);
         assert_eq!(config.event_loop.prompt_file, "TASK.md");
+        assert!(config.event_loop.watchdog.enabled);
+        assert_eq!(config.event_loop.watchdog.hard_timeout_seconds, 1800);
+        assert_eq!(config.event_loop.watchdog.no_event_timeout_seconds, 720);
+        assert_eq!(config.event_loop.watchdog.poll_interval_seconds, 10);
 
         let hat = config.hats.get("implementer").unwrap();
         assert_eq!(hat.triggers.len(), 2);
